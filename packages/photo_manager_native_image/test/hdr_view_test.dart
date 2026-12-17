@@ -75,6 +75,27 @@ void main() {
   );
 
   testWidgets(
+    'falls back to createDateSecond when modifiedDateSecond is missing',
+    (tester) async {
+      _mockPlatformViews();
+      final AssetEntity entity = AssetEntity(
+        id: 'a',
+        typeInt: AssetType.image.index,
+        width: 4032,
+        height: 3024,
+        createDateSecond: 77,
+      );
+      await tester.pumpWidget(_host(NativeAssetHdrView(entity, size: 2217)));
+
+      expect(
+        tester.widget<UiKitView>(find.byType(UiKitView)).creationParams,
+        <String, Object?>{'assetId': 'a', 'modified': 77, 'size': 2217},
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
     'Android builds a hybrid composition PlatformViewLink',
     (tester) async {
       final List<MethodCall> creates = _mockPlatformViews();

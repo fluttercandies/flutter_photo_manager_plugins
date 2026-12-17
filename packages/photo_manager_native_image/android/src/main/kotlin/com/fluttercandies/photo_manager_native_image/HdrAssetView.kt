@@ -46,29 +46,31 @@ internal class HdrRevisionCache<T>(
     private val decodedLimit: Int = 3,
     private val sdrLimit: Int = 200,
 ) {
-    private val decoded = object : LinkedHashMap<String, T>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, T>?): Boolean =
+    private data class CacheKey(val assetId: String, val modified: Long)
+
+    private val decoded = object : LinkedHashMap<CacheKey, T>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, T>?): Boolean =
             size > decodedLimit
     }
-    private val sdr = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+    private val sdr = object : LinkedHashMap<CacheKey, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, Boolean>?): Boolean =
             size > sdrLimit
     }
 
     @Synchronized
-    fun getDecoded(assetId: String, modified: Long): T? = decoded[cacheKey(assetId, modified)]
+    fun getDecoded(assetId: String, modified: Long): T? = decoded[CacheKey(assetId, modified)]
 
     @Synchronized
     fun putDecoded(assetId: String, modified: Long, entry: T) {
-        decoded[cacheKey(assetId, modified)] = entry
+        decoded[CacheKey(assetId, modified)] = entry
     }
 
     @Synchronized
-    fun isSdr(assetId: String, modified: Long): Boolean = sdr[cacheKey(assetId, modified)] == true
+    fun isSdr(assetId: String, modified: Long): Boolean = sdr[CacheKey(assetId, modified)] == true
 
     @Synchronized
     fun markSdr(assetId: String, modified: Long) {
-        sdr[cacheKey(assetId, modified)] = true
+        sdr[CacheKey(assetId, modified)] = true
     }
 
     @Synchronized
@@ -76,10 +78,6 @@ internal class HdrRevisionCache<T>(
         val entries = decoded.values.toList()
         decoded.clear()
         return entries
-    }
-
-    companion object {
-        fun cacheKey(assetId: String, modified: Long): String = "$assetId:$modified"
     }
 }
 
@@ -127,7 +125,7 @@ class HdrAssetView(
     private val decoder: NativeImageDecoder,
     executor: ExecutorService,
     assetId: String?,
-    modified: Long = 0L,
+    modified: Long,
     size: Int,
 ) : PlatformView {
     private val imageView = ImageView(context).apply { scaleType = ImageView.ScaleType.MATRIX }
@@ -143,16 +141,18 @@ class HdrAssetView(
         if (id != null && size > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             imageView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMatrix() }
             val keyAssetId = id.toString()
-            val hit = HdrDecodeCache.store.getDecoded(keyAssetId, modified)
             if (HdrDecodeCache.store.isSdr(keyAssetId, modified)) {
                 // Known to have no gain map: stay transparent.
-            } else if (hit != null && hit.size >= size && !hit.bitmap.isRecycled) {
-                rotation = hit.rotation
-                imageView.setImageBitmap(hit.bitmap)
-            } else try {
-                executor.execute { decode(context, id, keyAssetId, modified, size) }
-            } catch (_: Exception) {
-                // The executor was shut down with the engine; the view stays transparent.
+            } else {
+                val hit = HdrDecodeCache.store.getDecoded(keyAssetId, modified)
+                if (hit != null && hit.size >= size && !hit.bitmap.isRecycled) {
+                    rotation = hit.rotation
+                    imageView.setImageBitmap(hit.bitmap)
+                } else try {
+                    executor.execute { decode(context, id, keyAssetId, modified, size) }
+                } catch (_: Exception) {
+                    // The executor was shut down with the engine; the view stays transparent.
+                }
             }
         }
     }

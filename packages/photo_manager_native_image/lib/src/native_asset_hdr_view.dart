@@ -43,7 +43,8 @@ class NativeAssetHdrView extends StatelessWidget {
       entity.type == AssetType.image,
       'NativeAssetHdrView draws images only.',
     );
-    final int modified = entity.modifiedDateSecond ?? 0;
+    final int modified =
+        entity.modifiedDateSecond ?? entity.createDateSecond ?? 0;
     final Map<String, Object?> params = <String, Object?>{
       'assetId': entity.id,
       'modified': modified,
