@@ -21,6 +21,7 @@ final class HdrAssetViewFactory: NSObject, FlutterPlatformViewFactory {
             frame: frame,
             loader: loader,
             assetId: params?["assetId"] as? String,
+            modified: (params?["modified"] as? NSNumber)?.int64Value ?? 0,
             size: (params?["size"] as? NSNumber)?.intValue ?? 0
         )
     }
@@ -36,8 +37,9 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
         return queue
     }()
 
-    /// Decoded HDR images by asset id, so a page that comes back draws at once instead of
-    /// decoding the original again. Assets that decoded as SDR are remembered too and skipped.
+    /// Decoded HDR images by asset id and modification revision, so a page that comes back draws
+    /// at once instead of decoding the original again. Assets that decoded as SDR are remembered
+    /// too and skipped.
     private static let decoded: NSCache<NSString, HdrDecodeResult> = {
         let cache = NSCache<NSString, HdrDecodeResult>()
         cache.countLimit = 3
@@ -54,10 +56,35 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
     static let idleClearDelay: TimeInterval = 10
     static let fadeInDuration: TimeInterval = 0.2
 
+    static func cacheKey(assetId: String, modified: Int64) -> NSString {
+        "\(assetId):\(modified)" as NSString
+    }
+
+    static func cachedDecoded(assetId: String, modified: Int64) -> HdrDecodeResult? {
+        decoded.object(forKey: cacheKey(assetId: assetId, modified: modified))
+    }
+
+    static func storeDecoded(_ result: HdrDecodeResult, assetId: String, modified: Int64) {
+        decoded.setObject(result, forKey: cacheKey(assetId: assetId, modified: modified))
+    }
+
+    static func isKnownSdr(assetId: String, modified: Int64) -> Bool {
+        sdrAssets.object(forKey: cacheKey(assetId: assetId, modified: modified)) != nil
+    }
+
+    static func markSdr(assetId: String, modified: Int64) {
+        sdrAssets.setObject(NSNumber(value: true), forKey: cacheKey(assetId: assetId, modified: modified))
+    }
+
+    static func resetCaches() {
+        decoded.removeAllObjects()
+        sdrAssets.removeAllObjects()
+    }
+
     private let imageView = UIImageView()
     private var requestId: PHImageRequestID = PHInvalidImageRequestID
 
-    init(frame: CGRect, loader: NativeImageLoader, assetId: String?, size: Int) {
+    init(frame: CGRect, loader: NativeImageLoader, assetId: String?, modified: Int64 = 0, size: Int) {
         super.init()
         imageView.frame = frame
         imageView.contentMode = .scaleAspectFill
@@ -66,13 +93,13 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
         Self.retainLive()
         guard #available(iOS 17.0, *), let assetId = assetId, size > 0 else { return }
         imageView.preferredImageDynamicRange = .high
-        if Self.sdrAssets.object(forKey: assetId as NSString) != nil { return }
-        if let hit = Self.decoded.object(forKey: assetId as NSString), hit.shortSide >= size {
+        if Self.isKnownSdr(assetId: assetId, modified: modified) { return }
+        if let hit = Self.cachedDecoded(assetId: assetId, modified: modified), hit.shortSide >= size {
             imageView.image = hit.image
             return
         }
         guard let asset = loader.fetchAsset(assetId) else { return }
-        load(asset: asset, size: size)
+        load(asset: asset, assetId: assetId, modified: modified, size: size)
     }
 
     deinit {
@@ -117,7 +144,7 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
     }
 
     @available(iOS 17.0, *)
-    private func load(asset: PHAsset, size: Int) {
+    private func load(asset: PHAsset, assetId: String, modified: Int64, size: Int) {
         let options = PHImageRequestOptions()
         options.version = .current
         options.deliveryMode = .highQualityFormat
@@ -134,14 +161,17 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
                 configuration.prefersHighDynamicRange = true
                 configuration.preparesImagesForDisplay = true
                 configuration.preferredThumbnailSize = pixelSize
-                let key = asset.localIdentifier as NSString
                 guard let image = UIImageReader(configuration: configuration).image(data: data),
                       image.isHighDynamicRange else {
-                    HdrAssetView.sdrAssets.setObject(NSNumber(value: true), forKey: key)
+                    HdrAssetView.markSdr(assetId: assetId, modified: modified)
                     return
                 }
                 // The request size is what a later view asks for; an original smaller than it is already full size.
-                HdrAssetView.decoded.setObject(HdrDecodeResult(image: image, shortSide: size), forKey: key)
+                HdrAssetView.storeDecoded(
+                    HdrDecodeResult(image: image, shortSide: size),
+                    assetId: assetId,
+                    modified: modified
+                )
                 DispatchQueue.main.async { [weak self] in
                     self?.fadeIn(image)
                 }

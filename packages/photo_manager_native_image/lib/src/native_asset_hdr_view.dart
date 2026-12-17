@@ -43,8 +43,10 @@ class NativeAssetHdrView extends StatelessWidget {
       entity.type == AssetType.image,
       'NativeAssetHdrView draws images only.',
     );
+    final int modified = entity.modifiedDateSecond ?? 0;
     final Map<String, Object?> params = <String, Object?>{
       'assetId': entity.id,
+      'modified': modified,
       'size': size,
     };
     final Widget platformView;
@@ -94,7 +96,7 @@ class NativeAssetHdrView extends StatelessWidget {
     return IgnorePointer(
       child: KeyedSubtree(
         key: ValueKey<(String, int, int)>(
-          (entity.id, entity.modifiedDateSecond ?? 0, size),
+          (entity.id, modified, size),
         ),
         child: platformView,
       ),

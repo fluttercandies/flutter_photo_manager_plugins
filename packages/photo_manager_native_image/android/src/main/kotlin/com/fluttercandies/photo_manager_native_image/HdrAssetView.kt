@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.util.LruCache
 import android.view.View
 import android.widget.ImageView
 import io.flutter.plugin.common.StandardMessageCodec
@@ -25,8 +24,9 @@ class HdrAssetViewFactory(
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         val params = args as? Map<*, *>
         val assetId = params?.get("assetId") as? String
+        val modified = (params?.get("modified") as? Number)?.toLong() ?: 0L
         val size = (params?.get("size") as? Number)?.toInt() ?: 0
-        return HdrAssetView(context, decoder, executor, assetId, size)
+        return HdrAssetView(context, decoder, executor, assetId, modified, size)
     }
 }
 
@@ -38,33 +38,76 @@ private const val PROBE_SAMPLE = 16
 private const val FADE_IN_MS = 200L
 
 /**
- * Decoded HDR bitmaps by asset id, so a page that comes back draws at once instead of
- * decoding the original again. Assets without a gain map are remembered too and skipped.
- * Bitmaps belong to the cache: views never recycle them, and the cache recycles them only
- * when it is cleared after the last view is gone ([IDLE_CLEAR_MS]).
+ * Revision-keyed in-memory LRU cache for positive HDR decodes and negative SDR probes.
+ * Keyed by `(assetId, modified)` so editing an asset in place never reuses a stale bitmap
+ * or negative result from a previous revision.
+ */
+internal class HdrRevisionCache<T>(
+    private val decodedLimit: Int = 3,
+    private val sdrLimit: Int = 200,
+) {
+    private val decoded = object : LinkedHashMap<String, T>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, T>?): Boolean =
+            size > decodedLimit
+    }
+    private val sdr = object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+            size > sdrLimit
+    }
+
+    @Synchronized
+    fun getDecoded(assetId: String, modified: Long): T? = decoded[cacheKey(assetId, modified)]
+
+    @Synchronized
+    fun putDecoded(assetId: String, modified: Long, entry: T) {
+        decoded[cacheKey(assetId, modified)] = entry
+    }
+
+    @Synchronized
+    fun isSdr(assetId: String, modified: Long): Boolean = sdr[cacheKey(assetId, modified)] == true
+
+    @Synchronized
+    fun markSdr(assetId: String, modified: Long) {
+        sdr[cacheKey(assetId, modified)] = true
+    }
+
+    @Synchronized
+    fun evictAllDecoded(): List<T> {
+        val entries = decoded.values.toList()
+        decoded.clear()
+        return entries
+    }
+
+    companion object {
+        fun cacheKey(assetId: String, modified: Long): String = "$assetId:$modified"
+    }
+}
+
+/**
+ * Decoded HDR bitmaps by asset id and modification revision, so a page that comes back draws
+ * at once instead of decoding the original again. Assets without a gain map are remembered too
+ * and skipped. Bitmaps belong to the cache: views never recycle them, and the cache recycles
+ * them only when it is cleared after the last view is gone ([IDLE_CLEAR_MS]).
  */
 private object HdrDecodeCache {
     class Entry(val bitmap: Bitmap, val rotation: Int, val size: Int)
 
     const val IDLE_CLEAR_MS = 10_000L
 
-    val decoded = LruCache<String, Entry>(3)
-    val sdr = LruCache<String, Boolean>(200)
+    val store = HdrRevisionCache<Entry>()
     private val main = Handler(Looper.getMainLooper())
     private var live = 0
     private val clear = Runnable {
-        val entries = decoded.snapshot().values
-        decoded.evictAll()
-        entries.forEach { it.bitmap.recycle() }
+        store.evictAllDecoded().forEach { it.bitmap.recycle() }
     }
 
     /** Keeps [entry] only while a view is alive; otherwise recycles it. Main thread only. */
-    fun store(key: String, entry: Entry): Boolean {
+    fun put(assetId: String, modified: Long, entry: Entry): Boolean {
         if (live == 0) {
             entry.bitmap.recycle()
             return false
         }
-        decoded.put(key, entry)
+        store.putDecoded(assetId, modified, entry)
         return true
     }
 
@@ -84,6 +127,7 @@ class HdrAssetView(
     private val decoder: NativeImageDecoder,
     executor: ExecutorService,
     assetId: String?,
+    modified: Long = 0L,
     size: Int,
 ) : PlatformView {
     private val imageView = ImageView(context).apply { scaleType = ImageView.ScaleType.MATRIX }
@@ -98,14 +142,15 @@ class HdrAssetView(
         val id = assetId?.toLongOrNull()
         if (id != null && size > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             imageView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMatrix() }
-            val hit = HdrDecodeCache.decoded.get(assetId)
-            if (HdrDecodeCache.sdr.get(assetId) == true) {
+            val keyAssetId = id.toString()
+            val hit = HdrDecodeCache.store.getDecoded(keyAssetId, modified)
+            if (HdrDecodeCache.store.isSdr(keyAssetId, modified)) {
                 // Known to have no gain map: stay transparent.
             } else if (hit != null && hit.size >= size && !hit.bitmap.isRecycled) {
                 rotation = hit.rotation
                 imageView.setImageBitmap(hit.bitmap)
             } else try {
-                executor.execute { decode(context, id, size) }
+                executor.execute { decode(context, id, keyAssetId, modified, size) }
             } catch (_: Exception) {
                 // The executor was shut down with the engine; the view stays transparent.
             }
@@ -121,7 +166,7 @@ class HdrAssetView(
         HdrDecodeCache.release()
     }
 
-    private fun decode(context: Context, id: Long, size: Int) {
+    private fun decode(context: Context, id: Long, keyAssetId: String, modified: Long, size: Int) {
         if (disposed) return
         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
         val resolver = context.contentResolver
@@ -135,7 +180,7 @@ class HdrAssetView(
             val hasGainmap = small.hasGainmap()
             small.recycle()
             if (!hasGainmap) {
-                HdrDecodeCache.sdr.put(id.toString(), true)
+                HdrDecodeCache.store.markSdr(keyAssetId, modified)
                 return
             }
             if (disposed) return
@@ -150,7 +195,7 @@ class HdrAssetView(
             }
             val rotation = decoder.legacyImageMetadata(uri).third
             val entry = HdrDecodeCache.Entry(bitmap, rotation, size)
-            mainHandler.post { if (HdrDecodeCache.store(id.toString(), entry)) show(bitmap, rotation) }
+            mainHandler.post { if (HdrDecodeCache.put(keyAssetId, modified, entry)) show(bitmap, rotation) }
         } catch (_: Exception) {
             // Any failure leaves the view transparent.
         }
