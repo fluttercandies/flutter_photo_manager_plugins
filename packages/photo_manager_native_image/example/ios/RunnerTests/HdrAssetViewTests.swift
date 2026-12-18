@@ -32,4 +32,16 @@ final class HdrAssetViewTests: XCTestCase {
         XCTAssertTrue(HdrAssetView.isKnownSdr(assetId: "asset-1", modified: 100))
         XCTAssertFalse(HdrAssetView.isKnownSdr(assetId: "asset-1", modified: 200))
     }
+
+    @available(iOS 17.0, *)
+    func testFailedDecodeIsNotCachedAsSdr() {
+        XCTAssertFalse(HdrAssetView.isHdr(nil, assetId: "asset-1", modified: 100))
+        XCTAssertFalse(HdrAssetView.isKnownSdr(assetId: "asset-1", modified: 100))
+    }
+
+    @available(iOS 17.0, *)
+    func testDecodedSdrImageIsCachedAsSdr() {
+        XCTAssertFalse(HdrAssetView.isHdr(UIImage(), assetId: "asset-1", modified: 100))
+        XCTAssertTrue(HdrAssetView.isKnownSdr(assetId: "asset-1", modified: 100))
+    }
 }

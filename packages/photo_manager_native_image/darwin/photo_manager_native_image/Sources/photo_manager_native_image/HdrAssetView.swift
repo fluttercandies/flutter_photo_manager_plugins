@@ -76,6 +76,15 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
         sdrAssets.setObject(NSNumber(value: true), forKey: cacheKey(assetId: assetId, modified: modified))
     }
 
+    /// A failed decode (nil) is not cached so the next open retries; only a decoded SDR image is remembered.
+    @available(iOS 17.0, *)
+    static func isHdr(_ image: UIImage?, assetId: String, modified: Int64) -> Bool {
+        guard let image = image else { return false }
+        if image.isHighDynamicRange { return true }
+        markSdr(assetId: assetId, modified: modified)
+        return false
+    }
+
     static func resetCaches() {
         decoded.removeAllObjects()
         sdrAssets.removeAllObjects()
@@ -161,9 +170,8 @@ final class HdrAssetView: NSObject, FlutterPlatformView {
                 configuration.prefersHighDynamicRange = true
                 configuration.preparesImagesForDisplay = true
                 configuration.preferredThumbnailSize = pixelSize
-                guard let image = UIImageReader(configuration: configuration).image(data: data),
-                      image.isHighDynamicRange else {
-                    HdrAssetView.markSdr(assetId: assetId, modified: modified)
+                let image = UIImageReader(configuration: configuration).image(data: data)
+                guard let image = image, HdrAssetView.isHdr(image, assetId: assetId, modified: modified) else {
                     return
                 }
                 // The request size is what a later view asks for; an original smaller than it is already full size.
